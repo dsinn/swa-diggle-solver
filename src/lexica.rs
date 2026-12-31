@@ -19,8 +19,7 @@
 //! `utils/dictionaries/bone.lua` is a descriptor: `key = 'bone'`, `subkey = 'Bone'`,
 //! `lexicon = require'utils.lexica.bones'`. `utils/dictionaries.lua:23` then derives the status key as
 //! `'lexiconBonus' .. (subkey or key)` — so `lexiconBonusBone`. The descriptor cannot be read as plain
-//! data because of that `require`, so it is evaluated with a `require` that simply returns the module
-//! name, which turns the call into the string we actually want.
+//! data because of that `require`, so each required module is represented by a stub with its name.
 //!
 //! Lexicon files themselves are plain data: `return { abarthrosis=1, acanthous=2, … }`, lowercase keys.
 
@@ -62,7 +61,9 @@ impl Lexica {
         let entries = std::fs::read_dir(&dir)?;
         for e in entries.filter_map(|e| e.ok()) {
             let path = e.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("lua") {
+            // Since v56.8 main.lua describes the full search dictionary, not a themed bonus.
+            if path.ends_with("main.lua") || path.extension().and_then(|s| s.to_str()) != Some("lua")
+            {
                 continue;
             }
             match Self::load_one(game_dir, &path) {
@@ -76,10 +77,11 @@ impl Lexica {
 
     fn load_one(game_dir: &Path, descriptor: &Path) -> Result<Option<Lexicon>, crate::Error> {
         let src = std::fs::read_to_string(descriptor)?;
-        // `require'utils.lexica.bones'` becomes the string "utils.lexica.bones", so the descriptor
-        // parses as data and tells us which lexicon file to read.
-        let shimmed = format!("local function require(n) return n end\n{src}");
-        let table = parse(&shimmed)?;
+        // Ignore preload functions (aeiou) and keep Tanuki's tutorial-only edit on the
+        // stub. The static list still comes from the module named by the descriptor.
+        let table = crate::game::save::parse_module_named(&format!(
+            "local persistent = {{ tutorials = {{}} }}\n{src}"
+        ))?;
         let Some(key) = table.str_at("key") else { return Ok(None) };
         // `utils/dictionaries.lua:23`: lexiconBonusKey defaults to 'lexiconBonus'..(subkey or key).
         let suffix = table.str_at("subkey").unwrap_or(key);
@@ -87,7 +89,7 @@ impl Lexica {
             .str_at("lexiconBonusKey")
             .map(|s| s.to_string())
             .unwrap_or_else(|| format!("lexiconBonus{suffix}"));
-        let Some(module) = table.str_at("lexicon") else { return Ok(None) };
+        let Some(module) = table.str_at("lexicon.__module") else { return Ok(None) };
 
         let rel = module.replace('.', "/");
         let lex_path = game_dir.join(format!("{rel}.lua"));
@@ -241,6 +243,7 @@ mod tests {
         }
         let lx = Lexica::load(&game_dir()).unwrap();
         assert!(lx.problems().is_empty(), "problems: {:?}", lx.problems());
+        assert!(lx.words_for("main").is_none());
         assert!(lx.len() >= 8, "expected several lexica, got {}", lx.len());
         // Derived per `utils/dictionaries.lua:23` from subkey 'Bone'.
         assert!(lx.status_keys().contains(&"lexiconBonusBone"), "keys: {:?}", lx.status_keys());

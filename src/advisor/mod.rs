@@ -5,6 +5,7 @@
 pub mod annotate;
 pub mod bestiary;
 pub mod censor;
+mod dictionary;
 pub mod mode;
 pub mod palette;
 pub mod settings;

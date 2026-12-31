@@ -55,15 +55,23 @@ pub struct Dictionary {
 }
 
 impl Dictionary {
+    pub fn base_path(game_dir: &Path) -> std::path::PathBuf {
+        let english = game_dir.join("utils/lexica/en.lua");
+        if english.is_file() { english } else { game_dir.join("utils/dictionary.lua") }
+    }
+
     /// Reads the game's dictionary.
     ///
-    /// `utils/dictionary.lua` is 345k lines of `word="definition",`, with keys occasionally bracketed
+    /// The English dictionary is 345k lines of `word="definition",`, with keys occasionally bracketed
     /// (`["'un"]="…"`) when they are not valid Lua identifiers. Scanned line-by-line in Rust rather
     /// than evaluated as Lua: the definitions are megabytes of text we have no use for, and building
     /// a 345k-entry Lua table to throw away the values would be pure waste.
     pub fn load(game_dir: &Path) -> Result<Self, crate::Error> {
-        let path = game_dir.join("utils/dictionary.lua");
-        let text = std::fs::read_to_string(&path)?;
+        Self::load_file(&Self::base_path(game_dir))
+    }
+
+    pub(crate) fn load_file(path: &Path) -> Result<Self, crate::Error> {
+        let text = std::fs::read_to_string(path)?;
         let mut words = Vec::with_capacity(350_000);
         for line in text.lines() {
             let line = line.trim();
@@ -2270,7 +2278,7 @@ mod tests {
     }
 
     fn present() -> bool {
-        game_dir().join("utils/dictionary.lua").is_file()
+        Dictionary::base_path(&game_dir()).is_file()
     }
 
     fn plain(letters: &str) -> Vec<Tile> {
@@ -3713,7 +3721,7 @@ mod typeable_count {
     /// board makes most of the dictionary typeable, the trade-off is worth revisiting.
     #[test]
     fn only_a_fraction_of_the_dictionary_can_be_spelled_on_one_board() {
-        if !std::path::Path::new("../sternly-worded-adventures/utils/dictionary.lua").is_file() {
+        if !Dictionary::base_path(std::path::Path::new("../sternly-worded-adventures")).is_file() {
             return;
         }
         let dict =

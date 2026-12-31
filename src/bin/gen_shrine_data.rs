@@ -89,7 +89,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // ---- guesses ----
-    let dict = std::fs::read_to_string(g.join("utils/dictionary.lua"))?;
+    let dict = std::fs::read_to_string(diggle_solver::search::Dictionary::base_path(g))?;
     let keys = read_dictionary_keys(&dict)?;
     for len in 4usize..=7 {
         let words: Vec<String> = keys

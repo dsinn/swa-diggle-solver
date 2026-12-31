@@ -406,7 +406,10 @@ fn worker(
     mut options: diggle_solver::turn::Options,
 ) {
     let loading = std::time::Instant::now();
-    let res = match Resources::load(&args.game_dir) {
+    let Some(dir) = args.dirs.first() else {
+        return publish(hwnd, View { header: "APPDATA is not set".into(), ..View::default() });
+    };
+    let mut res = match Resources::for_save(&args.game_dir, dir) {
         Ok(r) => {
             telemetry::note(
                 "work",
@@ -419,9 +422,6 @@ fn worker(
             return publish(hwnd, View { header, ..View::default() });
         }
     };
-    if args.dirs.is_empty() {
-        return publish(hwnd, View { header: "APPDATA is not set".into(), ..View::default() });
-    }
     // The watcher speaks `Event`; this thread listens for `Input`. One forwarding thread joins
     // them, and ends when either side hangs up.
     let (events, from_watch) = mpsc::channel();
@@ -472,7 +472,13 @@ fn worker(
         match event {
             Event::Snapshot(snap) => {
                 let working = std::time::Instant::now();
-                let next = View::next(&current, &snap, &res, &mut peaks, options);
+                let next = match res.refresh_dictionary(&snap.dir) {
+                    Ok(()) => View::next(&current, &snap, &res, &mut peaks, options),
+                    Err(e) => View {
+                        header: format!("cannot load dictionary: {e}"),
+                        ..View::default()
+                    },
+                };
                 telemetry::note(
                     "work",
                     format_args!(

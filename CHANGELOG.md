@@ -9,6 +9,12 @@ behaviour freely.
 
 ### Advisor
 
+- Advisor now finds the English dictionary in both the old and v56.8 layouts. On v56.8 and
+  later, it searches the word list supplied by an active dictionary mod and names the mod
+  in the turn notes. Mods that only translate the interface leave the word list alone.
+- Fixed the dictionary warnings for vowel and Tanuki words in v56.8. Tanuki bonuses now
+  appear with 🦝 in the multiplier column.
+
 - **"Collapse table out of combat" also collapses once a fight is won** (or fled by smoke bomb),
   as the Finish button comes up, and stays collapsed through the rewards screen. "Fight on!" drops
   it again with the next turn (`Mode::fight_over`).

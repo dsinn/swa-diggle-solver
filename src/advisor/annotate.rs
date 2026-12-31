@@ -594,6 +594,7 @@ pub fn lexicon_emoji(name: &str) -> Option<&'static str> {
         "Iron" => "⛓️",
         "Metal" => "🤘",
         "Slime" => "🍮",
+        "Tanuki" => "🦝",
         _ => return None,
     })
 }

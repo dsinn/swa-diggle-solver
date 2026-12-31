@@ -4,6 +4,7 @@
 //! everything the advisor *decides* is tested here and the binary only draws it.
 
 use super::annotate::{rows, Row, ROW_CAP};
+use super::dictionary::Source;
 use super::mode::{classify, Mode, Snapshot};
 use super::palette::Palette;
 use crate::search::{Dictionary, Goal};
@@ -14,6 +15,7 @@ use std::path::{Path, PathBuf};
 pub struct Resources {
     pub game_dir: PathBuf,
     pub dict: Dictionary,
+    source: Source,
     pub scorer: crate::score::Scorer,
     pub letters: crate::letters::Weights,
     pub palette: Palette,
@@ -27,15 +29,34 @@ pub struct Resources {
 
 impl Resources {
     pub fn load(game_dir: &Path) -> Result<Self, crate::Error> {
+        Self::with_source(game_dir, Source::base(game_dir))
+    }
+
+    pub fn for_save(game_dir: &Path, save_dir: &Path) -> Result<Self, crate::Error> {
+        Self::with_source(game_dir, Source::resolve(game_dir, save_dir)?)
+    }
+
+    fn with_source(game_dir: &Path, source: Source) -> Result<Self, crate::Error> {
         Ok(Resources {
             game_dir: game_dir.to_path_buf(),
-            dict: Dictionary::load(game_dir)?,
+            dict: Dictionary::load_file(&source.path)?,
+            source,
             scorer: crate::score::Scorer::new(game_dir)?,
             letters: crate::letters::Weights::load(game_dir)?,
             palette: Palette::load(game_dir),
             lexica: crate::lexica::Lexica::cached(game_dir)?,
             bestiary: super::bestiary::Bestiary::cached(game_dir),
         })
+    }
+
+    /// A game restart or a different watched folder can change the active mods.
+    pub fn refresh_dictionary(&mut self, save_dir: &Path) -> Result<(), crate::Error> {
+        let source = Source::resolve(&self.game_dir, save_dir)?;
+        if source != self.source {
+            self.dict = Dictionary::load_file(&source.path)?;
+            self.source = source;
+        }
+        Ok(())
     }
 }
 
@@ -188,6 +209,9 @@ impl View {
         let ranked = ranking.elapsed();
         let annotating = std::time::Instant::now();
         let mut notes = plan.notes.clone();
+        if let Some(name) = &res.source.mod_name {
+            notes.push(format!("Dictionary from {name}"));
+        }
         notes.extend(crate::turn::goal_notes(cs, &plan.name, &plan.mods, plan.goal));
         if book.turn_undead_unknown() {
             notes.push(format!(
