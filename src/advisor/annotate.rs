@@ -626,6 +626,7 @@ fn ticks(a: crate::search::Afflictions) -> [(i64, &'static str, &'static str); 3
 /// Spell and status names are distinct even when they share an icon (Drain and Bleed).
 fn ranked_rows(
     cands: &[Candidate], cap: usize, qualifying: impl Fn(&Candidate) -> Vec<&'static str>,
+    diamonds: &[bool], mirror: bool,
 ) -> Vec<(usize, Item)> {
     let mut rows = Vec::new();
     if cap == 0 || cands.is_empty() {
@@ -652,6 +653,13 @@ fn ranked_rows(
         }
         if c.afflictions.bleed_stacks > 0 {
             pin("Bleed", BLEED, "attack");
+        }
+        if c.typed.tiles.last().and_then(|&i| diamonds.get(i)) == Some(&true) {
+            pin("a Diamond finish", "💎", "word");
+        }
+        // The Thorned mirror checks the submitted word, including wildcard substitutions.
+        if mirror && !c.word.is_empty() && c.word.bytes().eq(c.word.bytes().rev()) {
+            pin("the Thorned mirror (palindrome)", "🪞", "word");
         }
     }
     rows.extend(
@@ -695,7 +703,11 @@ pub fn rows(
             spells.qualifying(&c.word, &[])
         }
     };
-    ranked_rows(cands, cap, qualifying)
+    let diamonds: Vec<_> =
+        plan.tiles.iter().map(|t| scorer.material_name(t) == Some("gemheal")).collect();
+    let mirror = flag("onSubmitPalindromeGainAcidArmourLength").is_some()
+        || flag("onSubmitPalindromeGiveToxicWeakLength").is_some();
+    ranked_rows(cands, cap, qualifying, &diamonds, mirror)
         .into_iter()
         .map(|(i, rank)| (&cands[i], rank, typist.clicks(&cands[i].typed)))
         .map(|(c, rank, clicks)| Row {
@@ -759,7 +771,13 @@ mod tests {
         list[1].afflictions.toxin = 3;
         list[7].word = "ICE".into();
         list[7].afflictions.ice = 1;
-        let rows = ranked_rows(&list, 5, |c| if c.word == "ICE" { vec!["Ice"] } else { vec![] });
+        let rows = ranked_rows(
+            &list,
+            5,
+            |c| if c.word == "ICE" { vec!["Ice"] } else { vec![] },
+            &[],
+            false,
+        );
         let labels: Vec<_> = rows.iter().map(|(i, item)| (*i, item.text.as_str())).collect();
         assert_eq!(labels, [(0, "1"), (0, "🧪"), (7, "❄️"), (7, "❄️"), (1, "2")]);
         assert_ne!(rows[2].1.tip, rows[3].1.tip);
@@ -899,6 +917,13 @@ mod tests {
         assert_eq!(heals(100, 2).of(&tiles, &s, &c).health, 2, "capped at what is missing");
         let first = cand("TCA", 1, Tier::Fallback, vec![2, 0, 1]);
         assert_eq!(heals(100, 10).of(&tiles, &s, &first).health, 0, "only when last");
+        let middle = cand("ATC", 1, Tier::Fallback, vec![1, 2, 0]);
+        let another = cand("ACT", 1, Tier::Fallback, vec![1, 0, 2]);
+        let rows =
+            ranked_rows(&[first, middle, c, another], 5, |_| vec![], &[false, false, true], false);
+        assert_eq!(rows[1].0, 2);
+        assert_eq!(rows[1].1.text, "💎");
+        assert_eq!(rows.iter().filter(|(_, rank)| rank.text == "💎").count(), 1);
     }
 
     /// Braced wood last: 4 armour per braced tile, up to the cap — `FUD`, not `DAU`.

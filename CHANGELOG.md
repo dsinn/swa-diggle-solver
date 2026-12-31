@@ -17,6 +17,8 @@ behaviour freely.
 
 - **Find the best word for each available spell and enemy status** just below #1. The rank
   column shows the matching Spell or Damage icon. Hover over it for the effect and original rank.
+- A 💎 in the rank column marks the highest-ranked word that plays a Diamond tile last.
+- With the Thorned mirror equipped, 🪞 marks the highest-ranked playable palindrome.
 
 - **"Collapse table out of combat" also collapses once a fight is won** (or fled by smoke bomb),
   as the Finish button comes up, and stays collapsed through the rewards screen. "Fight on!" drops

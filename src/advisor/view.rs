@@ -528,6 +528,45 @@ mod tests {
     }
 
     #[test]
+    fn thorned_mirror_pins_only_the_best_palindrome_when_equipped() {
+        let res = res();
+        let mut save = turn();
+        let start = save.find("tileboard = {").unwrap();
+        let end = start + save[start..].find('}').unwrap();
+        // Keep the word pool small enough to see the best palindrome in the unpinned list.
+        let board: String = "LEVELNOONZZZZZZZ".chars().map(|c| format!("\"{c}\", ")).collect();
+        save.replace_range(start..=end, &format!("tileboard = {{ {board} }}"));
+        let view = |src: &str| {
+            View::next(
+                &View::default(),
+                &snap(Some(src)),
+                &res,
+                &mut Default::default(),
+                Default::default(),
+            )
+        };
+        let plain = view(&save);
+        assert!(plain.rows.iter().all(|r| r.row.rank.text != "🪞"));
+        let best = plain
+            .rows
+            .iter()
+            .find(|r| {
+                let word = &r.row.word;
+                word.chars().eq(word.chars().rev())
+            })
+            .expect("playable palindrome");
+        let worn = view(&save.replacen(
+            "gearFlags = {",
+            "gearFlags = { onSubmitPalindromeGainAcidArmourLength = 1, \
+             onSubmitPalindromeGiveToxicWeakLength = 1,",
+            1,
+        ));
+        let mut pins = worn.rows.iter().filter(|r| r.row.rank.text == "🪞");
+        assert_eq!(pins.next().unwrap().row.word, best.row.word);
+        assert!(pins.next().is_none());
+    }
+
+    #[test]
     fn a_held_spell_shows_on_the_words_that_cast_it() {
         let res = res();
         let held = turn().replacen(
