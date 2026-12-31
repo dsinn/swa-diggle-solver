@@ -94,7 +94,11 @@ impl Lexica {
         let rel = module.replace('.', "/");
         let lex_path = game_dir.join(format!("{rel}.lua"));
         let lex_src = std::fs::read_to_string(&lex_path)?;
-        let lex = parse(&lex_src)?;
+        // Newer lexica check the word language before returning the English table.
+        // Keep the same English word set as the solver without loading game modules.
+        let lex = parse(&format!(
+            "local function require(n) if n == 'utils.wordlanguage' then return 'en' end end\n{lex_src}"
+        ))?;
         let words: HashSet<String> = lex.map.keys().map(|w| w.to_ascii_uppercase()).collect();
         if words.is_empty() {
             return Err(crate::Error::Config(format!("empty lexicon {}", lex_path.display())));

@@ -1690,7 +1690,7 @@ fn cell_items(v: &View, item: usize, sub: i32) -> Vec<diggle_solver::advisor::an
     let Some(r) = v.rows.get(item) else { return Vec::new() };
     let plain = |text: String| vec![a::Item { text, tip: String::new() }];
     match sub {
-        0 => plain((item + 1).to_string()),
+        0 => vec![r.row.rank.clone()],
         MOUSE_COLUMN => a::mouse_items(&r.row),
         WORD_COLUMN => plain(word_text(r)),
         3 => a::damage_items(&r.row),

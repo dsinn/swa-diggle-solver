@@ -15,9 +15,19 @@ behaviour freely.
 - Fixed the dictionary warnings for vowel and Tanuki words in v56.8. Tanuki bonuses now
   appear with 🦝 in the multiplier column.
 
+- **Find the best word for each available spell and enemy status** just below #1. The rank
+  column shows the matching Spell or Damage icon. Hover over it for the effect and original rank.
+
 - **"Collapse table out of combat" also collapses once a fight is won** (or fled by smoke bomb),
   as the Finish button comes up, and stays collapsed through the rewards screen. "Fight on!" drops
   it again with the next turn (`Mode::fight_over`).
+
+### Combat word selection
+
+#### Damage
+
+- Restored English spell dictionaries and word bonuses in game versions that check the word
+  language before loading each list.
 
 ## [0.3.0] - 2026-11-09
 

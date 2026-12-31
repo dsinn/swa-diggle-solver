@@ -16,6 +16,7 @@ pub const ROW_CAP: usize = 500;
 /// One row of the list.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Row {
+    pub rank: Item,
     pub word: String,
     /// The word's direct damage, as the game shows it. [`Row::afflictions`] is on top of it.
     pub score: i64,
@@ -350,22 +351,21 @@ pub fn afflictions_text(a: crate::search::Afflictions) -> String {
 /// Bleed is shown as the stacks the word applies, as the game previews it, and explained: a flat
 /// loss each turn, not the stack count ([`crate::search::Afflictions::bleed_stacks`]).
 pub fn affliction_items(a: crate::search::Afflictions) -> Vec<Item> {
-    let mut items: Vec<Item> =
-        [(a.toxin, "🧪", "Toxin"), (a.ice, "❄️", "Ice"), (a.burn, "🔥", "Burn")]
-            .iter()
-            .filter(|(n, ..)| *n > 0)
-            .map(|(n, emoji, what)| {
-                Item::new(
-                    format!("+{n} {emoji}"),
-                    format!("{what}: the enemy loses {n} more health at the start of its turn"),
-                )
-            })
-            .collect();
+    let mut items: Vec<Item> = ticks(a)
+        .iter()
+        .filter(|(n, ..)| *n > 0)
+        .map(|(n, emoji, what)| {
+            Item::new(
+                format!("+{n} {emoji}"),
+                format!("{what}: the enemy loses {n} more health at the start of its turn"),
+            )
+        })
+        .collect();
     if a.bleed_stacks > 0 {
         let n = a.bleed_stacks;
         let each = a.bleed.max(1);
         items.push(Item::new(
-            format!("+{n} 🩸"),
+            format!("+{n} {BLEED}"),
             format!(
                 "{n} bleed: at the start of each of its turns the enemy loses {each} health and \
                  the bleed wears down; while it bleeds it cannot heal"
@@ -616,7 +616,51 @@ pub fn spell_emoji(heading: &str) -> Option<&'static str> {
     }
 }
 
-/// The list's rows, at most `cap` of them, in the order given.
+const BLEED: &str = "🩸";
+
+fn ticks(a: crate::search::Afflictions) -> [(i64, &'static str, &'static str); 3] {
+    [(a.toxin, "🧪", "Toxin"), (a.ice, "❄️", "Ice"), (a.burn, "🔥", "Burn")]
+}
+
+/// Keep #1 first, then show the first qualifying play per effect before resuming at #2.
+/// Spell and status names are distinct even when they share an icon (Drain and Bleed).
+fn ranked_rows(
+    cands: &[Candidate], cap: usize, qualifying: impl Fn(&Candidate) -> Vec<&'static str>,
+) -> Vec<(usize, Item)> {
+    let mut rows = Vec::new();
+    if cap == 0 || cands.is_empty() {
+        return rows;
+    }
+    rows.push((0, Item::new("1", "")));
+    let mut seen = std::collections::HashSet::new();
+    for (i, c) in cands.iter().enumerate() {
+        if rows.len() == cap {
+            break;
+        }
+        let mut pin = |name: &'static str, icon: &str, kind: &'static str| {
+            if rows.len() < cap && seen.insert((kind, name)) {
+                rows.push((i, Item::new(icon, format!("Best {kind} for {name} (#{})", i + 1))));
+            }
+        };
+        for name in qualifying(c) {
+            pin(name, spell_emoji(name).unwrap_or(name), "word");
+        }
+        for (n, icon, name) in ticks(c.afflictions) {
+            if n > 0 {
+                pin(name, icon, "attack");
+            }
+        }
+        if c.afflictions.bleed_stacks > 0 {
+            pin("Bleed", BLEED, "attack");
+        }
+    }
+    rows.extend(
+        (1..cands.len()).take(cap - rows.len()).map(|i| (i, Item::new((i + 1).to_string(), ""))),
+    );
+    rows
+}
+
+/// The list's rows, at most `cap` of them.
 pub fn rows(
     plan: &TurnPlan, cs: &Table, scorer: &Scorer, spells: &crate::spells::SpellBook,
     cands: &[Candidate], cap: usize,
@@ -642,11 +686,20 @@ pub fn rows(
             .collect()
     };
     let typist = crate::typist::Typist::new(&plan.tiles, &plan.geom);
-    cands
-        .iter()
-        .take(cap)
-        .map(|c| (c, typist.clicks(&c.typed)))
-        .map(|(c, clicks)| Row {
+    let qualifying = |c: &Candidate| {
+        if !spells.has_spells() {
+            Vec::new()
+        } else if spells.needs_letters(c.typed.tiles.len()) {
+            spells.qualifying(&c.word, &tile_letters(c))
+        } else {
+            spells.qualifying(&c.word, &[])
+        }
+    };
+    ranked_rows(cands, cap, qualifying)
+        .into_iter()
+        .map(|(i, rank)| (&cands[i], rank, typist.clicks(&cands[i].typed)))
+        .map(|(c, rank, clicks)| Row {
+            rank,
             word: c.word.clone(),
             score: c.score - c.afflictions.total(),
             afflictions: c.afflictions,
@@ -666,7 +719,7 @@ pub fn rows(
             pierces: c.pierces,
             letters: letters_of(&plan.tiles, c, &clicks),
             mouse: clicks.iter().any(|&k| k),
-            spells: spell_column(c.cast, spells.qualifying(&c.word, &tile_letters(c))),
+            spells: spell_column(c.cast, qualifying(c)),
         })
         .collect()
 }
@@ -697,6 +750,19 @@ mod tests {
             cast: None,
             afflictions: Default::default(),
         }
+    }
+
+    #[test]
+    fn effect_rows_search_past_the_cap_and_keep_shared_icons_distinct() {
+        let mut list = vec![cand("ONE", 1, Tier::Fallback, vec![]); 8];
+        list[0].afflictions.toxin = 1;
+        list[1].afflictions.toxin = 3;
+        list[7].word = "ICE".into();
+        list[7].afflictions.ice = 1;
+        let rows = ranked_rows(&list, 5, |c| if c.word == "ICE" { vec!["Ice"] } else { vec![] });
+        let labels: Vec<_> = rows.iter().map(|(i, item)| (*i, item.text.as_str())).collect();
+        assert_eq!(labels, [(0, "1"), (0, "🧪"), (7, "❄️"), (7, "❄️"), (1, "2")]);
+        assert_ne!(rows[2].1.tip, rows[3].1.tip);
     }
 
     fn heals(need: i64, missing: i64) -> Heals {

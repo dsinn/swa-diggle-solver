@@ -251,6 +251,20 @@ impl SpellBook {
         }
     }
 
+    /// Only Four heal checks individual tiles, and only on a four-tile play.
+    pub(crate) fn needs_letters(&self, tiles: usize) -> bool {
+        self.heal4 && tiles == 4
+    }
+
+    pub(crate) fn has_spells(&self) -> bool {
+        !self.dictionary.is_empty()
+            || self.turn_undead.is_some()
+            || self.heal4
+            || self.vowels
+            || self.vowels_y
+            || self.uwu
+    }
+
     /// Is Turn undead held, with the enemy's nature unknown? Then its doubling is not counted.
     pub fn turn_undead_unknown(&self) -> bool {
         self.turn_undead.is_some() && self.undead.is_none()

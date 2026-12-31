@@ -543,6 +543,8 @@ mod tests {
             Default::default(),
         );
         let fire = res.lexica.words_for("fire").unwrap();
+        assert_eq!(v.rows[1].row.rank.text, "🔥");
+        assert!(fire.contains(&v.rows[1].row.word));
         let mut cast = 0;
         for r in &v.rows {
             assert_eq!(
@@ -770,6 +772,7 @@ mod tests {
         );
         let row = |w: &str| v.rows.iter().position(|r| r.row.word == w).expect(w);
         let (fir, drift) = (row("FIRWOOD"), row("DRIFTWOOD"));
+        assert!(v.rows.iter().any(|r| r.row.rank.text == "❄️" && r.row.afflictions.ice > 0));
         let f = &v.rows[fir];
         assert_eq!(f.row.letters[0].tile, 14, "FIRWOOD starts on the Chrysocolla");
         assert_eq!((f.row.score, f.row.afflictions.ice), (30, 1), "boosted, and the ice ticks");
