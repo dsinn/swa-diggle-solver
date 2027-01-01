@@ -182,9 +182,8 @@ fn convert_table(t: mlua::Table, lenient: bool) -> Result<Table, crate::Error> {
     Ok(out)
 }
 
-fn eval(source: &str, lenient: bool) -> Result<Table, crate::Error> {
-    // No stdlib: a data file has no business calling anything.
-    let lua = Lua::new_with(StdLib::NONE, LuaOptions::default())
+fn eval(source: &str, lenient: bool, libs: StdLib) -> Result<Table, crate::Error> {
+    let lua = Lua::new_with(libs, LuaOptions::default())
         .map_err(|e| crate::Error::Config(format!("lua init: {e}")))?;
     let value: mlua::Value = lua.load(source).eval()?;
     match convert(value, lenient)? {
@@ -195,7 +194,7 @@ fn eval(source: &str, lenient: bool) -> Result<Table, crate::Error> {
 
 /// Parses save-file *source*. Separated from [`load`] so it is testable without a save on disk.
 pub fn parse(source: &str) -> Result<Table, crate::Error> {
-    eval(source, false)
+    eval(source, false, StdLib::NONE)
 }
 
 /// Parses a **game source module** that is data with a thin dressing of code.
@@ -224,7 +223,7 @@ __meta.__index = function() return __stub end
 __meta.__call = function() return __stub() end
 local function require(name) return __stub() end
 ";
-    eval(&format!("{SHIM}{source}"), true)
+    eval(&format!("{SHIM}{source}"), true, StdLib::NONE)
 }
 
 /// [`parse_module`], except that each stub remembers the module it stands for, as a `__module`
@@ -242,8 +241,10 @@ local function __stub() return setmetatable({}, __meta) end
 __meta.__index = function() return __stub() end
 __meta.__call = function() return __stub() end
 local function require(name) return setmetatable({ __module = name }, __meta) end
+local function loc(key, fallback) return fallback end
 ";
-    eval(&format!("{SHIM}{source}"), true)
+    // Enemy names use loc(key, English name). Alot formats the key with string.format.
+    eval(&format!("{SHIM}{source}"), true, StdLib::STRING)
 }
 
 /// Reads and parses a save file.

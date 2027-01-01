@@ -729,7 +729,7 @@ mod tests {
     /// held deals double, can kill, and must rank and read as such — `ACETABULUM` had been shown at
     /// half its damage, below words that could not kill.
     #[test]
-    fn turn_undead_doubles_a_bone_word_against_a_skeleton() {
+    fn turn_undead_pins_and_doubles_a_bone_word_against_a_skeleton_but_not_a_mimic() {
         let res = res();
         let board: String = "ACETABULUMQXZJVK".chars().map(|c| format!("\"{c}\", ")).collect();
         let save = |spell: bool| {
@@ -761,7 +761,20 @@ mod tests {
             &mut Default::default(),
             Default::default(),
         );
+        assert!(cast.rows.iter().any(|r| r.row.rank.text == "💀"));
+        let mimic = View::next(
+            &View::default(),
+            &snap(Some(&save(true).replace("Bones McCoy", "Chest"))),
+            &res,
+            &mut Default::default(),
+            Default::default(),
+        );
+        assert!(mimic.rows.iter().all(|r| r.row.rank.text != "💀"));
+        assert!(!mimic.notes.contains("cannot tell whether"));
+        let bone = row(&mimic).expect("bone words remain playable");
+        assert!(bone.row.spells.is_empty());
         let (plain, cast) = (row(&plain).expect("spellable"), row(&cast).expect("spellable"));
+        assert_eq!(bone.row.score, plain.row.score);
         assert!(plain.row.score > 0);
         assert_eq!(cast.row.score, plain.row.score * 2);
         assert_eq!(cast.row.spells.first().map(|s| s.text.as_str()), Some("💀"));

@@ -7,6 +7,11 @@ behaviour freely.
 
 ## [Unreleased]
 
+### Advisor
+
+- Advisor now recommends Turn undead only against confirmed undead enemies. It used to pin
+  a bone word against Mimics, including those disguised as chests.
+
 ## [0.4.0] - 2026-12-31
 
 Tested against game version v56.8.

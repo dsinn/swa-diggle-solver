@@ -78,7 +78,7 @@ fn flag_of(heading: &str) -> &'static str {
         "Metal" => "spellMetal",
         "Drain" => "spellVampire",
         "Curse" => "spellSwears",
-        "Turn" | "Turn (if undead)" => "spellTurnUndead",
+        "Turn" => "spellTurnUndead",
         "Four heal" => "spellHeal4",
         "Vowels" => "spellAEIOU",
         "UwU" => "spellUwU",
@@ -270,6 +270,10 @@ impl SpellBook {
         self.turn_undead.is_some() && self.undead.is_none()
     }
 
+    fn can_turn(&self, word: &str) -> bool {
+        self.undead == Some(true) && self.turn_undead.as_ref().is_some_and(|w| w.contains(word))
+    }
+
     fn boost(&self, value: i64, school: School) -> i64 {
         self.power.boost(value, school)
     }
@@ -308,8 +312,7 @@ impl SpellBook {
                 _ => {}
             }
         }
-        if self.undead == Some(true) && self.turn_undead.as_ref().is_some_and(|w| w.contains(&word))
-        {
+        if self.can_turn(&word) {
             offer(self.boost(base * 2, School::Divine), "Turn");
         }
         best
@@ -349,8 +352,7 @@ impl SpellBook {
             };
             out.push((flag_of(heading), *heading, damage));
         }
-        if self.undead == Some(true) && self.turn_undead.as_ref().is_some_and(|w| w.contains(&word))
-        {
+        if self.can_turn(&word) {
             out.push(("spellTurnUndead", "Turn", self.boost(base * 2, School::Divine)));
         }
         let four_tiles =
@@ -445,12 +447,8 @@ impl SpellBook {
             .map(|(h, _)| *h)
             .collect();
         // Turn undead also needs the enemy to be undead (`TurnUndead.lua:22-25`).
-        if self.turn_undead.as_ref().is_some_and(|words| words.contains(&word)) {
-            match self.undead {
-                Some(true) => out.push("Turn"),
-                Some(false) => {}
-                None => out.push("Turn (if undead)"),
-            }
+        if self.can_turn(&word) {
+            out.push("Turn");
         }
         // `Heal4.lua:17-34`: four tiles of one letter, or a four-letter word of one letter.
         let four_tiles =
@@ -809,12 +807,12 @@ mod tests {
         assert_eq!(boosted.best_cast(&metal, 100), (105, Some("Metal")), "110 less 5");
     }
 
-    /// Turn undead needs an undead enemy, which the save does not say; the label says so.
     #[test]
-    fn turn_undead_is_marked_as_needing_undead() {
+    fn unknown_enemies_get_a_warning_but_no_turn_recommendation() {
         let lex = lexica();
         let bone = lex.words_for("bone").unwrap().iter().next().unwrap().clone();
         let s = SpellBook::from_save(&holding(&["spellTurnUndead"]), &lex, None);
-        assert_eq!(s.qualifying(&bone, &letters(&bone)), vec!["Turn (if undead)"]);
+        assert!(s.turn_undead_unknown());
+        assert!(s.qualifying(&bone, &letters(&bone)).is_empty());
     }
 }

@@ -611,7 +611,7 @@ pub fn spell_emoji(heading: &str) -> Option<&'static str> {
         "Metal" => lexicon_emoji("Metal"),
         "Drain" => lexicon_emoji("Blood"),
         "Curse" => lexicon_emoji("Swears"),
-        "Turn" | "Turn (if undead)" => lexicon_emoji("Bone"),
+        "Turn" => lexicon_emoji("Bone"),
         "Four heal" => Some("💚"),
         "Vowels" => Some("🔤"),
         _ => None,

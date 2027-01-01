@@ -18,6 +18,8 @@ pub struct Bestiary {
     lists: HashMap<String, HashSet<String>>,
     /// Name list module → whether each enemy type drawing from it is undead.
     undead_by_list: HashMap<String, Vec<bool>>,
+    /// Fixed names, including the Mimic's disguise ("Chest").
+    undead_by_name: HashMap<String, Vec<bool>>,
     /// Files that would not evaluate. Their enemies are unknown.
     pub problems: Vec<String>,
 }
@@ -71,11 +73,15 @@ impl Bestiary {
         b
     }
 
-    /// Every table in an enemy file that names a list and has categories is an enemy type.
+    /// Some enemies have a fixed name and no categories table at all.
     fn collect_enemies(&mut self, t: &Table) {
-        if let (Some(list), Some(_)) = (t.str_at("name.__module"), t.table_at("categories")) {
-            let undead = t.path("categories.undead").is_some();
+        let undead = t.path("categories.undead").is_some();
+        if let Some(list) = t.str_at("name.__module") {
             self.undead_by_list.entry(list.to_string()).or_default().push(undead);
+        } else if let (Some(name), Some(kind)) = (t.str_at("name"), t.str_at("typeName")) {
+            for key in [name, kind] {
+                self.undead_by_name.entry(key.to_string()).or_default().push(undead);
+            }
         }
         for v in t.arr.iter().chain(t.map.values()) {
             if let Value::Table(inner) = v {
@@ -91,14 +97,14 @@ impl Bestiary {
         v
     }
 
-    /// Is an enemy with this name undead? `None` when the name is in no list an enemy draws from,
-    /// or the lists it is in disagree.
+    /// Unknown or conflicting names give no verdict.
     pub fn undead(&self, name: &str) -> Option<bool> {
         let verdicts: Vec<bool> = self
             .lists
             .iter()
             .filter(|(_, names)| names.contains(name))
             .filter_map(|(list, _)| self.undead_by_list.get(list))
+            .chain(self.undead_by_name.get(name))
             .flatten()
             .copied()
             .collect();
@@ -130,6 +136,13 @@ mod tests {
         let b = bestiary();
         let slime = b.names_in("rpg.names.slime").into_iter().next().expect("slime names load");
         assert_eq!(b.undead(&slime), Some(false), "{slime}");
+    }
+
+    #[test]
+    fn a_mimic_is_not_undead_even_in_disguise() {
+        let b = bestiary();
+        assert_eq!(b.undead("Chest"), Some(false));
+        assert_eq!(b.undead("Mimic"), Some(false));
     }
 
     #[test]
