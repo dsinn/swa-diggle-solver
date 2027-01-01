@@ -720,6 +720,25 @@ pub fn scored(
     scored_cast(scorer, mods, word, consumed, typed, corners_used, corner_count).0
 }
 
+/// Score handed to the spell, before school power and weapon bonuses.
+pub(crate) fn base_score(
+    scorer: &Scorer, mods: &Modifiers, word: &str, consumed: &[Tile],
+    typed: Option<&crate::typist::Typed>, corners_used: usize, corner_count: usize,
+) -> i64 {
+    let facts = crate::gear::Facts::new(word, consumed, typed, &mods.dicts);
+    let adjust = mods.plan.apply(&facts, &mods.fight);
+    let modifier = mods.modifier_for_base(word, corners_used, corner_count, adjust.mult);
+    scorer.score_typed_with(
+        consumed,
+        // Letters, not tiles, and `len()` rather than a scan: the dictionary is ASCII A-Z
+        // (`search.rs:67-68`), so the byte length is the letter count.
+        word.len(),
+        modifier,
+        adjust.pre_add,
+        adjust.post_add,
+    )
+}
+
 /// [`scored`], and the spell to cast for that damage — `None` for the plain attack.
 ///
 /// A held spell is an alternative to the plain attack, chosen on the cast buttons
@@ -731,18 +750,7 @@ pub fn scored_cast(
     scorer: &Scorer, mods: &Modifiers, word: &str, consumed: &[Tile],
     typed: Option<&crate::typist::Typed>, corners_used: usize, corner_count: usize,
 ) -> (i64, Option<&'static str>) {
-    let facts = crate::gear::Facts::new(word, consumed, typed, &mods.dicts);
-    let adjust = mods.plan.apply(&facts, &mods.fight);
-    let modifier = mods.modifier_for_base(word, corners_used, corner_count, adjust.mult);
-    let score = scorer.score_typed_with(
-        consumed,
-        // Letters, not tiles, and `len()` rather than a scan: the dictionary is ASCII A-Z
-        // (`search.rs:67-68`), so the byte length is the letter count.
-        word.len(),
-        modifier,
-        adjust.pre_add,
-        adjust.post_add,
-    );
+    let score = base_score(scorer, mods, word, consumed, typed, corners_used, corner_count);
     // The weapon layer, which is the only gear that can make us over-estimate: `bonusBastard`
     // removes 6 from a seven-letter word (`rpgview.lua:871-876`). Clamped at zero because the game
     // takes `math.max(0, damageByPlayer-effectiveArmour)` downstream and a negative here would
@@ -1763,6 +1771,23 @@ pub fn ranked_with_progress(
     )
 }
 
+pub(crate) fn tier_of(goal: Goal, mods: &Modifiers, score: i64, reach: i64) -> Tier {
+    // Judged on reach, which is the damage measured the way the thresholds are (see
+    // [`Modifiers::reach`]) — except the floor, which is about whether the word lands at all.
+    match goal {
+        Goal::RankedKill { need } | Goal::FirstKill { need } if reach >= need => Tier::InBand,
+        Goal::Scare { need, below } if reach >= need && reach < below => Tier::InBand,
+        Goal::Scare { below, .. } if reach >= below => Tier::Overshoot,
+        Goal::Scare { .. } if score >= MIN_MEANINGFUL_DAMAGE => Tier::Under,
+        Goal::Scare { .. } if mods.stall => Tier::Stall,
+        Goal::Hold { lethal, .. } if reach >= lethal => Tier::Overshoot,
+        Goal::Hold { below, .. } if reach >= below => Tier::Flees,
+        Goal::Hold { .. } if score >= MIN_MEANINGFUL_DAMAGE => Tier::Under,
+        Goal::Hold { .. } => Tier::Stall,
+        _ => Tier::Fallback,
+    }
+}
+
 type RankProgress<'a> = (Duration, &'a mut dyn FnMut(&[Candidate]) -> bool);
 
 #[allow(clippy::too_many_arguments)]
@@ -1778,22 +1803,6 @@ fn rank_words(
     let corner_count = geometry.corner_count();
     let words = dict.words();
     let threads = threads.max(1).min(words.len().max(1));
-    // Judged on reach, which is the damage measured the way the thresholds are (see
-    // [`Modifiers::reach`]) — except the floor, which is about whether the word lands at all.
-    let tier_of = |score: i64, reach: i64| -> Tier {
-        match goal {
-            Goal::RankedKill { need } | Goal::FirstKill { need } if reach >= need => Tier::InBand,
-            Goal::Scare { need, below } if reach >= need && reach < below => Tier::InBand,
-            Goal::Scare { below, .. } if reach >= below => Tier::Overshoot,
-            Goal::Scare { .. } if score >= MIN_MEANINGFUL_DAMAGE => Tier::Under,
-            Goal::Scare { .. } if mods.stall => Tier::Stall,
-            Goal::Hold { lethal, .. } if reach >= lethal => Tier::Overshoot,
-            Goal::Hold { below, .. } if reach >= below => Tier::Flees,
-            Goal::Hold { .. } if score >= MIN_MEANINGFUL_DAMAGE => Tier::Under,
-            Goal::Hold { .. } => Tier::Stall,
-            _ => Tier::Fallback,
-        }
-    };
     // Each worker writes to its own buffer. Only the snapshot reader shares those locks.
     let results: Vec<Mutex<Vec<Candidate>>> = (0..threads).map(|_| Mutex::default()).collect();
     let cursor = std::sync::atomic::AtomicUsize::new(0);
@@ -1830,7 +1839,7 @@ fn rank_words(
                             );
                             let reach = mods.reach(word, score);
                             let afflictions = mods.afflictions(scorer, word, &consumed);
-                            let tier = tier_of(score, reach);
+                            let tier = tier_of(goal, mods, score, reach);
                             // Every tier that is ordered by the ranking, in full or on a tie: all but
                             // the gentlest-first ones.
                             let ranked = !matches!(tier, Tier::Overshoot | Tier::Flees);

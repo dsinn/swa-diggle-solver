@@ -378,6 +378,8 @@ pub fn affliction_items(a: crate::search::Afflictions) -> Vec<Item> {
 /// The rapier's mark on a hit that ignores armour. The Advisor draws the game's rapier art in its
 /// place; the emoji is what a plain-text view shows.
 pub const RAPIER: &str = "🤺";
+/// The window substitutes the Book of fire artwork for this text fallback.
+pub const FIRE_BOOK: &str = "📕";
 
 /// The Damage column, item by item: the hit, the rapier's mark, then [`affliction_items`]. The
 /// hit leads so the numbers line up down the left-aligned column.
@@ -625,7 +627,7 @@ fn ticks(a: crate::search::Afflictions) -> [(i64, &'static str, &'static str); 3
 /// Keep #1 first, then show the first qualifying play per effect before resuming at #2.
 /// Spell and status names are distinct even when they share an icon (Drain and Bleed).
 fn ranked_rows(
-    cands: &[Candidate], cap: usize, qualifying: impl Fn(&Candidate) -> Vec<&'static str>,
+    cands: &[Candidate], cap: usize, mut qualifying: impl FnMut(&Candidate) -> Vec<&'static str>,
     diamonds: &[bool], mirror: bool,
 ) -> Vec<(usize, Item)> {
     let mut rows = Vec::new();
@@ -668,6 +670,52 @@ fn ranked_rows(
     rows
 }
 
+/// The ordinary row may save a Corundum or recommend a different spell. Consider
+/// every placement the solver offers, preferring the ordinary one on equal burn.
+fn consider_fire(
+    best: &mut Option<(i64, Candidate)>, plan: &TurnPlan, scorer: &Scorer,
+    typist: &crate::typist::Typist<'_>, c: &Candidate,
+) {
+    let mods = &plan.mods;
+    let Some(book) = &mods.spells else { return };
+    let alternatives = typist.placements(&c.word);
+    for typed in std::iter::once(&c.typed).chain(alternatives.iter().filter(|t| **t != c.typed)) {
+        let tiles: Vec<_> = typed.tiles.iter().map(|&i| plan.tiles[i].clone()).collect();
+        let burn = mods.burn_applied(scorer, &c.word, &tiles, Some("Fire"));
+        if burn <= best.as_ref().map_or(0, |(n, _)| *n) {
+            continue;
+        }
+        let base = crate::search::base_score(
+            scorer,
+            mods,
+            &c.word,
+            &tiles,
+            Some(typed),
+            typed.corners_used,
+            plan.geom.corner_count(),
+        );
+        let hit = book.power().boost(base, crate::spells::School::Arcane)
+            + mods.weapon.bonus_for(&c.word, &tiles).damage_delta;
+        let afflictions = mods.afflictions(scorer, &c.word, &tiles);
+        let score = hit.max(0) + afflictions.total();
+        let reach = mods.reach(&c.word, score);
+        *best = Some((
+            burn,
+            Candidate {
+                word: c.word.clone(),
+                typed: typed.clone(),
+                cast: Some("Fire"),
+                score,
+                reach,
+                pierces: c.pierces,
+                tier: crate::search::tier_of(plan.goal, mods, score, reach),
+                rank: None,
+                afflictions,
+            },
+        ));
+    }
+}
+
 /// The list's rows, at most `cap` of them.
 pub fn rows(
     plan: &TurnPlan, cs: &Table, scorer: &Scorer, spells: &crate::spells::SpellBook,
@@ -707,9 +755,30 @@ pub fn rows(
         plan.tiles.iter().map(|t| scorer.material_name(t) == Some("gemheal")).collect();
     let mirror = flag("onSubmitPalindromeGainAcidArmourLength").is_some()
         || flag("onSubmitPalindromeGiveToxicWeakLength").is_some();
-    ranked_rows(cands, cap, qualifying, &diamonds, mirror)
+    let mut fire = None;
+    let can_burn = cs.path("rpg.enemy.statusEffects.burnImmune").is_none();
+    let ranked = ranked_rows(
+        cands,
+        cap,
+        |c| {
+            let names = qualifying(c);
+            if can_burn && names.contains(&"Fire") {
+                consider_fire(&mut fire, plan, scorer, &typist, c);
+            }
+            names
+        },
+        &diamonds,
+        mirror,
+    );
+    let mut selected: Vec<_> = ranked.into_iter().map(|(i, rank)| (&cands[i], rank)).collect();
+    if let Some((burn, c)) = &fire {
+        let rank = Item::new(FIRE_BOOK, format!("Cast Fire for the most burn (+{burn} stacks)"));
+        selected.insert(1, (c, rank));
+        selected.truncate(cap);
+    }
+    selected
         .into_iter()
-        .map(|(i, rank)| (&cands[i], rank, typist.clicks(&cands[i].typed)))
+        .map(|(c, rank)| (c, rank, typist.clicks(&c.typed)))
         .map(|(c, rank, clicks)| Row {
             rank,
             word: c.word.clone(),

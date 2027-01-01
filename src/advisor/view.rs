@@ -669,7 +669,8 @@ mod tests {
             Default::default(),
         );
         let fire = res.lexica.words_for("fire").unwrap();
-        assert_eq!(v.rows[1].row.rank.text, "🔥");
+        assert_eq!(v.rows[1].row.rank.text, super::super::annotate::FIRE_BOOK);
+        assert_eq!(v.rows[2].row.rank.text, "🔥");
         assert!(fire.contains(&v.rows[1].row.word));
         let mut cast = 0;
         for r in &v.rows {
@@ -690,6 +691,38 @@ mod tests {
             Default::default(),
         );
         assert!(plain.rows.iter().all(|r| r.row.spells.is_empty()), "no spell held, none shown");
+    }
+
+    #[test]
+    fn fire_book_maximizes_stacks_with_the_corundum_twin() {
+        let res = res();
+        let mut save = turn().replacen("gearFlags = {", "gearFlags = { spellFire = 1,", 1);
+        let start = save.find("tileboard = {").unwrap();
+        let end = start + save[start..].find('}').unwrap();
+        save.replace_range(
+            start..=end,
+            r#"tileboard = {
+            "F", "I", "R", "E", "S", {"F", {bg="gemfire"}}, {"I", {bg="gemice"}},
+            "Q", "Q", "Q", "Q", "Q", "Q", "Q", "Q", "Q"
+        }"#,
+        );
+        let v = View::next(
+            &View::default(),
+            &snap(Some(&save)),
+            &res,
+            &mut Default::default(),
+            Default::default(),
+        );
+        let book = &v.rows[1].row;
+        assert_eq!(book.rank.text, super::super::annotate::FIRE_BOOK);
+        // FIERS and FIRES can tie. Five letters and two gems give eleven stacks.
+        assert!(res.lexica.words_for("fire").unwrap().contains(&book.word));
+        assert_eq!(book.word.len(), 5);
+        assert_eq!(book.letters[0].tile, 5);
+        assert!(book.letters.iter().any(|l| l.tile == 6));
+        assert!(book.rank.tip.contains("+11 stacks"), "{}", book.rank.tip);
+        assert!(book.spells[0].tip.starts_with("Cast Fire"));
+        assert!(v.rows.iter().any(|r| r.row.rank.text == "🔥"));
     }
 
     /// The bug a user found on a real save: against an undead enemy, a bone word with Turn undead

@@ -1353,7 +1353,11 @@ struct ColourText {
 /// call, 2026-11-08. Copied into `assets/advisor/` and built into the exe, so the Advisor needs
 /// no game checkout to show them. Every gauntlet shows the full gauntlet, even a partial one with
 /// its own art (`gauntlet-inf-01111-32.png` and the rest, `items/infinitives.lua:323`).
-const ICONS: [(&str, &[u8]); 3] = [
+const ICONS: [(&str, &[u8]); 4] = [
+    (
+        diggle_solver::advisor::annotate::FIRE_BOOK,
+        include_bytes!("../../assets/advisor/book-fire-32.png"),
+    ),
     (
         diggle_solver::pick::InfinitiveSource::Gauntlet.emoji(),
         include_bytes!("../../assets/advisor/gauntlet-inf-32.png"),
