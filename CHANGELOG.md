@@ -7,26 +7,23 @@ behaviour freely.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-31
+
+Tested against game version v56.8.
+
 ### Advisor
 
-- During long searches, the Advisor re-ranks the words it has found every two seconds.
-  A spinner beside the turn header shows that more results may still come in.
-- Fixed a flash in the results table when a new set of ranked words arrives. The table
-  keeps the previous results visible until the updated rows are ready to draw.
-- Advisor now finds the English dictionary in both the old and v56.8 layouts. On v56.8 and
-  later, it searches the word list supplied by an active dictionary mod and names the mod
-  in the turn notes. Mods that only translate the interface leave the word list alone.
-- Fixed the dictionary warnings for vowel and Tanuki words in v56.8. Tanuki bonuses now
-  appear with 🦝 in the multiplier column.
-
-- **Find the best word for each available spell and enemy status** just below #1. The rank
-  column shows the matching Spell or Damage icon. Hover over it for the effect and original rank.
-- A 💎 in the rank column marks the highest-ranked word that plays a Diamond tile last.
-- With the Thorned mirror equipped, 🪞 marks the highest-ranked playable palindrome.
-
-- **"Collapse table out of combat" also collapses once a fight is won** (or fled by smoke bomb),
-  as the Finish button comes up, and stays collapsed through the rewards screen. "Fight on!" drops
-  it again with the next turn (`Mode::fight_over`).
+- **Find the best word for each spell and effect** just below #1. Rank icons mark spells,
+  enemy statuses, Diamond finishes (💎) and, with the Thorned mirror, palindromes (🪞).
+  Hover for the effect and original rank. The Book of fire icon marks a separate pick for
+  maximum burn. Hover for the stack total, including Corundum and weapon bonuses.
+- **See results as the search runs.** Advisor updates the rankings every two seconds during
+  long searches. A spinner beside the turn header shows when more results may arrive.
+- **Advisor follows your active dictionary mod** and names it in the turn notes on v56.8
+  and later. It finds the English dictionary in both old and new game layouts. Vowel and
+  Tanuki words no longer trigger warnings on v56.8, and 🦝 marks Tanuki multipliers.
+- **“Collapse table out of combat” takes effect as soon as the fight ends**, including when
+  you flee by smoke bomb. The table stays hidden through rewards and reopens on the next turn.
 
 ### Combat word selection
 
@@ -187,7 +184,8 @@ you play the game yourself. It sends no input and reads only the Steam save fold
 First public release. A run from an empty save cleared the level 8 anomaly unattended, on game
 version v52.4. See the README for the video and the limits of that claim.
 
-[Unreleased]: https://github.com/dsinn/swa-diggle-solver/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/dsinn/swa-diggle-solver/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/dsinn/swa-diggle-solver/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/dsinn/swa-diggle-solver/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/dsinn/swa-diggle-solver/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/dsinn/swa-diggle-solver/releases/tag/v0.1.0
