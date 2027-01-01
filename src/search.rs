@@ -43,7 +43,8 @@ use crate::typist::Typist;
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{mpsc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Shortest word the search will consider. One: the game has no minimum, and "a"/"I" are real words.
 pub const MIN_WORD_LEN: usize = 1;
@@ -1738,8 +1739,39 @@ pub fn ranked(
     dict: &Dictionary, scorer: &Scorer, tiles: &[Tile], geometry: &Geometry, mods: &Modifiers,
     goal: Goal, picking: &crate::pick::Context, threads: usize,
 ) -> Vec<Candidate> {
+    rank_words(dict, scorer, tiles, geometry, mods, goal, picking, threads, None).unwrap()
+}
+
+/// Like [`ranked`], with sorted snapshots during the search. Returning false from the callback
+/// stops the workers and discards the superseded search.
+#[allow(clippy::too_many_arguments)]
+pub fn ranked_with_progress(
+    dict: &Dictionary, scorer: &Scorer, tiles: &[Tile], geometry: &Geometry, mods: &Modifiers,
+    goal: Goal, picking: &crate::pick::Context, threads: usize,
+    mut progress: impl FnMut(&[Candidate]) -> bool,
+) -> Option<Vec<Candidate>> {
+    rank_words(
+        dict,
+        scorer,
+        tiles,
+        geometry,
+        mods,
+        goal,
+        picking,
+        threads,
+        Some((Duration::from_secs(2), &mut progress)),
+    )
+}
+
+type RankProgress<'a> = (Duration, &'a mut dyn FnMut(&[Candidate]) -> bool);
+
+#[allow(clippy::too_many_arguments)]
+fn rank_words(
+    dict: &Dictionary, scorer: &Scorer, tiles: &[Tile], geometry: &Geometry, mods: &Modifiers,
+    goal: Goal, picking: &crate::pick::Context, threads: usize, progress: Option<RankProgress<'_>>,
+) -> Option<Vec<Candidate>> {
     if tiles.is_empty() {
-        return Vec::new();
+        return Some(Vec::new());
     }
     let picking = &goal.picking(picking);
     let typist = Typist::new(tiles, geometry);
@@ -1762,19 +1794,27 @@ pub fn ranked(
             _ => Tier::Fallback,
         }
     };
-    let all: Mutex<Vec<Candidate>> = Mutex::new(Vec::new());
+    // Each worker writes to its own buffer. Only the snapshot reader shares those locks.
+    let results: Vec<Mutex<Vec<Candidate>>> = (0..threads).map(|_| Mutex::default()).collect();
     let cursor = std::sync::atomic::AtomicUsize::new(0);
+    let cancelled = AtomicBool::new(false);
+    let (working, finished) = mpsc::channel::<()>();
+    let mut list = Vec::new();
     std::thread::scope(|scope| {
-        for _ in 0..threads {
-            let (all, cursor, typist, tier_of) = (&all, &cursor, &typist, &tier_of);
+        for results in &results {
+            let (cursor, typist, tier_of, cancelled) = (&cursor, &typist, &tier_of, &cancelled);
+            let working = working.clone();
             scope.spawn(move || {
-                let mut local = Vec::new();
+                let _working = working;
                 loop {
                     let start = cursor.fetch_add(CLAIM, Ordering::Relaxed);
                     if start >= words.len() {
                         break;
                     }
                     for word in &words[start..(start + CLAIM).min(words.len())] {
+                        if cancelled.load(Ordering::Relaxed) {
+                            return;
+                        }
                         let mut options: Vec<Candidate> = Vec::new();
                         for typed in typist.placements(word) {
                             let consumed: Vec<Tile> =
@@ -1841,17 +1881,36 @@ pub fn ranked(
                                 a
                             }
                         }) {
-                            local.push(best);
+                            results.lock().unwrap().push(best);
                         }
                     }
                 }
-                all.lock().unwrap().extend(local);
             });
         }
+        drop(working);
+        if let Some((interval, publish)) = progress {
+            let mut updated = Instant::now();
+            while finished.recv_timeout(interval.saturating_sub(updated.elapsed()))
+                == Err(mpsc::RecvTimeoutError::Timeout)
+            {
+                updated = Instant::now();
+                for results in &results {
+                    list.append(&mut results.lock().unwrap());
+                }
+                list.sort_by(|a, b| order(mods, a, b));
+                if !publish(&list) {
+                    cancelled.store(true, Ordering::Relaxed);
+                    break;
+                }
+            }
+        }
     });
-    let mut list = all.into_inner().unwrap();
+    if cancelled.into_inner() {
+        return None;
+    }
+    list.extend(results.into_iter().flat_map(|r| r.into_inner().unwrap()));
     list.sort_by(|a, b| order(mods, a, b));
-    list
+    Some(list)
 }
 
 /// [`ranked`]'s comparison: tier, then within it the tier's own ordering, then the tiebreaks.
@@ -3779,6 +3838,41 @@ mod ranked_tests {
 
     fn rank_all(w: &World, mods: &Modifiers, goal: Goal) -> Vec<Candidate> {
         ranked(&w.dict, &w.scorer, &w.board, &w.geom, mods, goal, &w.picking, 8)
+    }
+
+    #[test]
+    fn progress_sorts_accumulated_wildcard_results_and_preserves_the_final_order() {
+        let mut w = world();
+        w.board = vec![Tile::plain("."); 4];
+        w.dict.words.retain(|word| word.len() == 4);
+        let mods = Modifiers::none();
+        let goal = Goal::RankedKill { need: 3 };
+        let mut previous = HashSet::new();
+        let mut saw_partial = false;
+        let mut progress = |list: &[Candidate]| {
+            assert!(list.windows(2).all(|pair| order(&mods, &pair[0], &pair[1]).is_le()));
+            let words: HashSet<_> = list.iter().map(|c| c.word.clone()).collect();
+            assert_eq!(words.len(), list.len());
+            assert!(previous.is_subset(&words));
+            saw_partial |= !words.is_empty() && words.len() < w.dict.words.len();
+            previous = words;
+            true
+        };
+        let final_list = rank_words(
+            &w.dict,
+            &w.scorer,
+            &w.board,
+            &w.geom,
+            &mods,
+            goal,
+            &w.picking,
+            2,
+            Some((Duration::from_millis(20), &mut progress)),
+        )
+        .unwrap();
+        assert!(saw_partial);
+        let expected = rank_all(&w, &mods, goal);
+        assert!(final_list.iter().map(|c| &c.word).eq(expected.iter().map(|c| &c.word)));
     }
 
     fn tier_index(t: Tier) -> usize {

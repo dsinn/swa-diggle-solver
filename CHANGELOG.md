@@ -9,6 +9,10 @@ behaviour freely.
 
 ### Advisor
 
+- During long searches, the Advisor re-ranks the words it has found every two seconds.
+  A spinner beside the turn header shows that more results may still come in.
+- Fixed a flash in the results table when a new set of ranked words arrives. The table
+  keeps the previous results visible until the updated rows are ready to draw.
 - Advisor now finds the English dictionary in both the old and v56.8 layouts. On v56.8 and
   later, it searches the word list supplied by an active dictionary mod and names the mod
   in the turn notes. Mods that only translate the interface leave the word list alone.

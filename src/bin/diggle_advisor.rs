@@ -103,7 +103,9 @@ use windows::Win32::Graphics::Gdi::{
     COLOR_BTNFACE, COLOR_WINDOW, DT_CENTER, DT_SINGLELINE, DT_TOP, HFONT, HGDIOBJ, TEXTMETRICW,
     TRANSPARENT,
 };
-use windows::Win32::Graphics::Gdi::{GetDC, ReleaseDC, ScreenToClient, HDC};
+use windows::Win32::Graphics::Gdi::{
+    GetDC, RedrawWindow, ReleaseDC, ScreenToClient, HDC, RDW_FRAME, RDW_INVALIDATE, RDW_NOERASE,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
     ImageList_Create, InitCommonControlsEx, BST_CHECKED, CDDS_ITEMPREPAINT, CDDS_PREPAINT,
@@ -111,9 +113,9 @@ use windows::Win32::UI::Controls::{
     CDRF_SKIPDEFAULT, ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES, ICC_TAB_CLASSES, ILC_COLOR32,
     INITCOMMONCONTROLSEX, LVCFMT_LEFT, LVCFMT_RIGHT, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW,
     LVIF_TEXT, LVIR_BOUNDS, LVM_GETSUBITEMRECT, LVM_INSERTCOLUMNW, LVM_SETEXTENDEDLISTVIEWSTYLE,
-    LVM_SETIMAGELIST, LVM_SETITEMCOUNT, LVN_GETDISPINFOW, LVSIL_SMALL, LVS_EX_DOUBLEBUFFER,
-    LVS_EX_FULLROWSELECT, LVS_NOSORTHEADER, LVS_OWNERDATA, LVS_REPORT, NMHDR, NMLVCUSTOMDRAW,
-    NMLVDISPINFOW, NM_CUSTOMDRAW, WC_LISTVIEWW,
+    LVM_SETIMAGELIST, LVM_SETITEMCOUNT, LVN_GETDISPINFOW, LVSICF_NOINVALIDATEALL, LVSICF_NOSCROLL,
+    LVSIL_SMALL, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_NOSORTHEADER, LVS_OWNERDATA,
+    LVS_REPORT, NMHDR, NMLVCUSTOMDRAW, NMLVDISPINFOW, NM_CUSTOMDRAW, WC_LISTVIEWW,
 };
 use windows::Win32::UI::Controls::{
     ImageList_Destroy, HDM_GETITEMRECT, HDN_ITEMCHANGEDA, HDN_ITEMCHANGEDW, HIMAGELIST,
@@ -144,12 +146,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WINDOW_EX_STYLE,
     WINDOW_STYLE, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WM_APP, WM_CAPTURECHANGED, WM_COMMAND,
     WM_CREATE, WM_DESTROY, WM_GETFONT, WM_GETMINMAXINFO, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_NOTIFY, WM_SETCURSOR, WM_SETFONT, WM_SIZE, WM_SIZING, WM_TIMER, WNDCLASSW,
-    WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_TABSTOP,
-    WS_VISIBLE, WS_VSCROLL,
+    WM_MOUSEMOVE, WM_NOTIFY, WM_SETCURSOR, WM_SETFONT, WM_SETREDRAW, WM_SIZE, WM_SIZING, WM_TIMER,
+    WNDCLASSW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
-/// Posted to our own window when [`VIEW`] has changed. Never sent anywhere else.
+/// Posted to our own window when [`PENDING_VIEW`] has changed.
 const WM_VIEW: u32 = WM_APP + 1;
 const ID_TOPMOST: usize = 101;
 const ID_LOG: usize = 102;
@@ -164,6 +166,8 @@ const SAVE_DELAY_MS: u32 = 500;
 /// though Windows rounds a timer up to its tick of about 15.6 ms.
 const ID_SHADE: usize = 2;
 const SHADE_FRAME_MS: u32 = 15;
+const ID_SEARCH_SPINNER: usize = 3;
+const SEARCH_SPINNER_MS: u32 = 125;
 /// Static-control styles (`winuser.h`), which the `windows` crate does not expose as constants.
 const SS_CENTER: u32 = 0x1;
 const SS_CENTERIMAGE: u32 = 0x200;
@@ -190,15 +194,12 @@ fn options_of(s: &Settings) -> diggle_solver::turn::Options {
     diggle_solver::turn::Options { stall_on_free_turns: s.stall_on_free_turns }
 }
 
-/// The latest view, written by the worker and read by the window.
-static VIEW: OnceLock<Mutex<View>> = OnceLock::new();
-
-fn view() -> &'static Mutex<View> {
-    VIEW.get_or_init(|| Mutex::new(View::default()))
-}
-
 struct Ui {
+    /// The snapshot installed in the virtual list. Only the window thread changes it.
+    view: RefCell<View>,
     status: HWND,
+    search_spinner: HWND,
+    search_frame: std::cell::Cell<Option<usize>>,
     notes: HWND,
     topmost: HWND,
     log_toggle: HWND,
@@ -380,13 +381,12 @@ fn args() -> Args {
     Args { game_dir, dirs, timing_log }
 }
 
-/// When the last view was published, so the window can log how long it waited to draw it.
-static PUBLISHED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+/// The latest prepared snapshot and its publication time, taken together by the window thread.
+static PENDING_VIEW: Mutex<Option<(View, std::time::Instant)>> = Mutex::new(None);
 
 /// Publishes a view and tells the window. `hwnd` is carried as an integer so it can cross threads.
 fn publish(hwnd: isize, v: View) {
-    *view().lock().unwrap() = v;
-    *PUBLISHED.lock().unwrap() = Some(std::time::Instant::now());
+    *PENDING_VIEW.lock().unwrap() = Some((v, std::time::Instant::now()));
     // SAFETY: posting to our own window; a failure only means it has closed.
     unsafe {
         let _ = PostMessageW(HWND(hwnd as _), WM_VIEW, WPARAM(0), LPARAM(0));
@@ -437,23 +437,31 @@ fn worker(
     let mut current = View::default();
     // The last snapshot ranked, for re-ranking it when the options change.
     let mut last: Option<diggle_solver::advisor::mode::Snapshot> = None;
-    let mut pending: Option<Input> = None;
+    let mut pending = Vec::new();
     // Watch events received, numbered as the watcher numbers them (`watch::SENT`): one channel,
     // in order.
     let mut got = 0u64;
     loop {
-        let Some(first) = pending.take().or_else(|| rx.recv().ok()) else { return };
-        let mut event: Option<Event> = None;
+        if pending.is_empty() {
+            let Ok(first) = rx.recv() else { return };
+            pending.push(first);
+        }
+        let mut event = None;
+        let mut unreadable = None;
         let mut rerank = false;
         let mut skipped = Vec::new();
-        for input in std::iter::once(first).chain(std::iter::from_fn(|| rx.try_recv().ok())) {
+        for input in pending.drain(..).chain(rx.try_iter()) {
             match input {
-                Input::Watch(e) => {
+                Input::Watch(e @ Event::Snapshot(_)) => {
                     got += 1;
-                    if event.is_some() {
-                        skipped.push(got - 1);
+                    if let Some((number, _)) = event.replace((got, e)) {
+                        skipped.push(number);
                     }
-                    event = Some(e)
+                    unreadable = None;
+                }
+                Input::Watch(e @ Event::Unreadable { .. }) => {
+                    got += 1;
+                    unreadable = Some(e);
                 }
                 Input::Options(o) => {
                     rerank |= o != options;
@@ -461,9 +469,10 @@ fn worker(
                 }
             }
         }
-        let event = match (event, rerank, &last) {
-            (Some(e), ..) => e,
-            (None, true, Some(snap)) => Event::Snapshot(snap.clone()),
+        let event = match (event, rerank, &last, unreadable) {
+            (Some((_, e)), ..) => e,
+            (None, true, Some(snap), _) => Event::Snapshot(snap.clone()),
+            (None, _, _, Some(e)) => e,
             _ => continue,
         };
         if !skipped.is_empty() {
@@ -472,12 +481,35 @@ fn worker(
         match event {
             Event::Snapshot(snap) => {
                 let working = std::time::Instant::now();
+                let mut superseded = |mode: &Mode| {
+                    pending.extend(rx.try_iter());
+                    pending.iter().any(|input| match input {
+                        Input::Watch(e) => {
+                            e.supersedes_a_turn() && !matches!(mode, Mode::OutOfCombat)
+                        }
+                        Input::Options(o) => *o != options,
+                    })
+                };
                 let next = match res.refresh_dictionary(&snap.dir) {
-                    Ok(()) => View::next(&current, &snap, &res, &mut peaks, options),
-                    Err(e) => View {
+                    Ok(()) => {
+                        View::next_with_progress(&current, &snap, &res, &mut peaks, options, |v| {
+                            if superseded(&v.mode) {
+                                return false;
+                            }
+                            publish(hwnd, v);
+                            true
+                        })
+                    }
+                    Err(e) => Some(View {
                         header: format!("cannot load dictionary: {e}"),
                         ..View::default()
-                    },
+                    }),
+                };
+                last = Some(snap);
+                // Peaks only rise within a fight, so the superseded turn's reading stays true.
+                let Some(next) = next.filter(|v| !superseded(&v.mode)) else {
+                    telemetry::note("work", format_args!("#{got} superseded during ranking"));
+                    continue;
                 };
                 telemetry::note(
                     "work",
@@ -488,25 +520,6 @@ fn worker(
                         telemetry::since(working)
                     ),
                 );
-                last = Some(snap);
-                if let Ok(newer) = rx.try_recv() {
-                    let stale = match &newer {
-                        Input::Watch(e) => {
-                            e.supersedes_a_turn() && !matches!(next.mode, Mode::OutOfCombat)
-                        }
-                        // Ranked under the options just replaced, so not worth showing.
-                        Input::Options(o) => *o != options,
-                    };
-                    pending = Some(newer);
-                    // Peaks only rise within a fight, so the stale turn's reading stays true.
-                    if stale {
-                        telemetry::note(
-                            "work",
-                            format_args!("#{got} dropped unshown: something newer arrived"),
-                        );
-                        continue;
-                    }
-                }
                 current = next;
                 publish(hwnd, current.clone());
             }
@@ -608,6 +621,8 @@ unsafe fn create(hwnd: HWND) -> windows::core::Result<Ui> {
         CreateFontW(-TILE_TEXT, 0, 0, 0, 700, 0, 0, 0, 0, 0, 0, 0, 0, w!("Segoe Print"));
     let banner_font = CreateFontW(-28, 0, 0, 0, 600, 0, 0, 0, 0, 0, 0, 0, 0, w!("Segoe UI"));
     let status = child(hwnd, w!("STATIC"), w!(""), 0, 0)?;
+    let search_spinner = child(hwnd, w!("STATIC"), w!(""), SS_CENTER, 0)?;
+    let _ = ShowWindow(search_spinner, SW_HIDE);
     let notes = child(
         hwnd,
         w!("EDIT"),
@@ -672,8 +687,20 @@ unsafe fn create(hwnd: HWND) -> windows::core::Result<Ui> {
         LVS_REPORT | LVS_OWNERDATA | LVS_NOSORTHEADER | WS_BORDER.0 | WS_TABSTOP.0,
         0,
     )?;
+    let _ = ShowWindow(list, SW_HIDE);
     let banner = child(hwnd, w!("STATIC"), w!("Out of combat"), SS_CENTER | SS_CENTERIMAGE, 0)?;
-    for h in [status, notes, topmost, log_toggle, stall, underline, censor, collapse, list] {
+    for h in [
+        status,
+        search_spinner,
+        notes,
+        topmost,
+        log_toggle,
+        stall,
+        underline,
+        censor,
+        collapse,
+        list,
+    ] {
         SendMessageW(h, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
     }
     SendMessageW(banner, WM_SETFONT, WPARAM(banner_font.0 as usize), LPARAM(1));
@@ -703,7 +730,10 @@ unsafe fn create(hwnd: HWND) -> windows::core::Result<Ui> {
     // After the columns, so its tool lands on the Mult. header from the start.
     header_tooltip(hwnd, list)?;
     let ui = Ui {
+        view: RefCell::new(View::default()),
         status,
+        search_spinner,
+        search_frame: std::cell::Cell::new(None),
         notes,
         topmost,
         log_toggle,
@@ -845,7 +875,7 @@ unsafe extern "system" fn list_proc(
     let old: WNDPROC = std::mem::transmute(LIST_PROC.load(std::sync::atomic::Ordering::Relaxed));
     let result = CallWindowProcW(old, hwnd, msg, wparam, lparam);
     // The header tells the list, its parent, when a column changes width: dragged, or set by
-    // `fit_word_column`. Every column right of the Word column moves with it.
+    // `refresh`. Every column right of the Word column moves with it.
     if msg == WM_NOTIFY {
         let hdr = &*(lparam.0 as *const NMHDR);
         if hdr.code == HDN_ITEMCHANGEDW || hdr.code == HDN_ITEMCHANGEDA {
@@ -911,7 +941,7 @@ unsafe fn item_at(ui: &Ui, x: i32, y: i32) -> Option<((usize, i32, usize), RECT,
     if row < 0 || !EMOJI_COLUMNS.contains(&sub) {
         return None;
     }
-    let items = cell_items(&view().lock().unwrap(), row as usize, sub);
+    let items = cell_items(&ui.view.borrow(), row as usize, sub);
     let band = text_band(ui, row as usize, sub);
     let right = COLUMNS.get(sub as usize).is_some_and(|c| c.2);
     colour
@@ -949,9 +979,7 @@ unsafe fn cell_rect(list: HWND, row: usize, sub: i32) -> RECT {
 /// A tooltip on `control`, shown while the mouse is over it — a checkbox's label is part of the
 /// checkbox, so this covers both.
 ///
-/// The window has no manifest, so it gets comctl32 version 5, whose `TTTOOLINFOW` ends before
-/// `lpReserved`: that version refuses the full-size structure. `cbSize` is the shorter one, which
-/// version 6 accepts too.
+/// Use the version 5 structure size, which is accepted by both versions of the control.
 unsafe fn tooltip_for(owner: HWND, control: HWND, text: &str) -> windows::core::Result<HWND> {
     let tip = CreateWindowExW(
         WS_EX_TOPMOST,
@@ -990,6 +1018,7 @@ const PAD: i32 = 8;
 /// The header text, across the whole window; the checkboxes have a row of their own under it —
 /// the user's call, 2026-11-08, as there are too many to share its line.
 const HEADER_HEIGHT: i32 = 40;
+const SEARCH_SPINNER_WIDTH: i32 = 110;
 const BOX_HEIGHT: i32 = 24;
 /// Each checkbox's width, in the order they sit left to right: see [`Ui::boxes`].
 /// The order is the user's, 2026-11-08.
@@ -1049,10 +1078,27 @@ fn on_splitter(hwnd: HWND, y: i32) -> bool {
     s.log_open && y >= top + height && y < top + height + PAD
 }
 
+unsafe fn layout_header(ui: &Ui, w: i32) {
+    let mut width = (w - 2 * PAD).max(0);
+    if ui.search_frame.get().is_some() {
+        width = (width - SEARCH_SPINNER_WIDTH - PAD).max(0);
+        let _ = MoveWindow(
+            ui.search_spinner,
+            w - PAD - SEARCH_SPINNER_WIDTH,
+            PAD,
+            SEARCH_SPINNER_WIDTH,
+            HEADER_HEIGHT,
+            true,
+        );
+    }
+    let _ = MoveWindow(ui.status, PAD, PAD, width, HEADER_HEIGHT, true);
+    let _ = InvalidateRect(ui.status, None, true);
+}
+
 unsafe fn layout(hwnd: HWND, ui: &Ui) {
     let (w, h) = client_size(hwnd);
     let s = settings_now();
-    let _ = MoveWindow(ui.status, PAD, PAD, (w - 2 * PAD).max(0), HEADER_HEIGHT, true);
+    layout_header(ui, w);
     let (rects, _) = box_layout(w);
     for (b, rc) in ui.boxes().into_iter().zip(rects) {
         let _ = MoveWindow(b, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, true);
@@ -1069,13 +1115,8 @@ unsafe fn layout(hwnd: HWND, ui: &Ui) {
         let _ = MoveWindow(c, PAD, top, (w - 2 * PAD).max(0), (h - top - PAD).max(0), true);
     }
     // The system STATIC class has neither CS_HREDRAW nor CS_VREDRAW, so a resize repaints only
-    // the strip it uncovers. The banner's text is centred and the header's wraps, so both belong
-    // somewhere new after a resize: without this, shrinking left the banner's text where the old
-    // centre was (off the bottom, once the window was short enough) and growing did not bring it
-    // back.
-    for c in [ui.banner, ui.status] {
-        let _ = InvalidateRect(c, None, true);
-    }
+    // the strip it uncovers. The centred banner text moves on resize.
+    let _ = InvalidateRect(ui.banner, None, true);
 }
 
 /// Re-lays the window out, from inside a message handler.
@@ -1187,22 +1228,90 @@ fn mouse_y(lparam: LPARAM) -> i32 {
 /// Shows the newest view: the panel for its mode, and the text around it.
 ///
 /// One panel per mode. A shrine panel is the next one to add here.
-unsafe fn refresh(hwnd: HWND, ui: &Ui) {
-    let v = view().lock().unwrap().clone();
-    let title = match v.folder.as_str() {
-        "" => "Diggle Advisor".to_string(),
-        f => format!("Diggle Advisor - {f}"),
+unsafe fn refresh(hwnd: HWND, ui: &Ui, next: View) {
+    let show_list = !matches!(next.mode, Mode::OutOfCombat);
+    let (was_showing_list, count_changed, rows_changed, live_changed) = {
+        let prev = ui.view.borrow();
+        (
+            !matches!(prev.mode, Mode::OutOfCombat),
+            prev.rows.len() != next.rows.len(),
+            prev.rows != next.rows,
+            prev.live != next.live,
+        )
     };
-    let _ = SetWindowTextW(hwnd, &HSTRING::from(title.as_str()));
-    let _ = SetWindowTextW(ui.status, &HSTRING::from(v.header.as_str()));
-    let _ = SetWindowTextW(ui.notes, &HSTRING::from(v.notes.as_str()));
-    let show_list = !matches!(v.mode, Mode::OutOfCombat);
-    show_icon(hwnd, ui, show_list);
-    let _ = ShowWindow(ui.list, if show_list { SW_SHOW } else { SW_HIDE });
-    let _ = ShowWindow(ui.banner, if show_list { SW_HIDE } else { SW_SHOW });
-    SendMessageW(ui.list, LVM_SETITEMCOUNT, WPARAM(v.rows.len()), LPARAM(0));
-    fit_word_column(ui, &v);
-    let _ = InvalidateRect(ui.list, None, true);
+    let width = if show_list && rows_changed { word_column_width(ui, &next) } else { None };
+    let was_searching = ui.search_frame.get().is_some();
+    if rows_changed {
+        // A row under the mouse may refer to a different word after the swap.
+        hover(ui, WM_MOUSELEAVE, WPARAM(0), LPARAM(0));
+    }
+    // Batch geometry changes on the visible ListView, then let it paint the new snapshot
+    // in one buffered repaint. Keep the existing pixels up while measuring the new rows.
+    let batch = was_showing_list && show_list && (count_changed || width.is_some());
+    if batch {
+        SendMessageW(ui.list, WM_SETREDRAW, WPARAM(0), LPARAM(0));
+    }
+    let prev = ui.view.replace(next);
+    let v = ui.view.borrow();
+    if was_showing_list && !show_list {
+        let _ = ShowWindow(ui.list, SW_HIDE);
+    }
+    if count_changed {
+        let flags = LVSICF_NOINVALIDATEALL | if was_searching { LVSICF_NOSCROLL } else { 0 };
+        SendMessageW(ui.list, LVM_SETITEMCOUNT, WPARAM(v.rows.len()), LPARAM(flags as isize));
+    }
+    if let Some(width) = width {
+        SendMessageW(
+            ui.list,
+            LVM_SETCOLUMNWIDTH,
+            WPARAM(WORD_COLUMN as usize),
+            LPARAM(width as isize),
+        );
+    }
+    if batch {
+        SendMessageW(ui.list, WM_SETREDRAW, WPARAM(1), LPARAM(0));
+    }
+    if show_list && (rows_changed || live_changed) {
+        let _ = RedrawWindow(ui.list, None, None, RDW_INVALIDATE | RDW_FRAME | RDW_NOERASE);
+    }
+    if show_list != was_showing_list {
+        show_icon(hwnd, ui, show_list);
+        let _ = ShowWindow(ui.banner, if show_list { SW_HIDE } else { SW_SHOW });
+        if show_list {
+            let _ = ShowWindow(ui.list, SW_SHOW);
+        }
+    }
+    if v.searching != was_searching {
+        if v.searching {
+            ui.search_frame.set(Some(0));
+            draw_search_spinner(ui, 0);
+            let _ = SetTimer(hwnd, ID_SEARCH_SPINNER, SEARCH_SPINNER_MS, None);
+        } else {
+            ui.search_frame.set(None);
+            let _ = KillTimer(hwnd, ID_SEARCH_SPINNER);
+        }
+        layout_header(ui, client_size(hwnd).0);
+        let _ = ShowWindow(ui.search_spinner, if v.searching { SW_SHOW } else { SW_HIDE });
+    }
+    if prev.folder != v.folder {
+        let title = match v.folder.as_str() {
+            "" => "Diggle Advisor".to_string(),
+            f => format!("Diggle Advisor - {f}"),
+        };
+        let _ = SetWindowTextW(hwnd, &HSTRING::from(title.as_str()));
+    }
+    if prev.header != v.header {
+        let _ = SetWindowTextW(ui.status, &HSTRING::from(v.header.as_str()));
+    }
+    if prev.notes != v.notes {
+        let _ = SetWindowTextW(ui.notes, &HSTRING::from(v.notes.as_str()));
+    }
+}
+
+unsafe fn draw_search_spinner(ui: &Ui, frame: usize) {
+    let frames =
+        [w!("◴  Searching…"), w!("◷  Searching…"), w!("◶  Searching…"), w!("◵  Searching…")];
+    let _ = SetWindowTextW(ui.search_spinner, frames[frame % frames.len()]);
 }
 
 fn colorref((r, g, b): (u8, u8, u8)) -> COLORREF {
@@ -1734,7 +1843,7 @@ unsafe fn frame(
 
 /// Draws the word column: each letter on the colour of the tile it would be typed into.
 unsafe fn draw_word(ui: &Ui, cd: &NMLVCUSTOMDRAW) {
-    let v = view().lock().unwrap();
+    let v = ui.view.borrow();
     let Some(r) = v.rows.get(cd.nmcd.dwItemSpec) else { return };
     let hdc = cd.nmcd.hdc;
     let mut rc = RECT { top: WORD_COLUMN, left: LVIR_BOUNDS as i32, ..Default::default() };
@@ -1902,13 +2011,11 @@ unsafe fn tile_width(hdc: windows::Win32::Graphics::Gdi::HDC, text: &[u16]) -> i
     size.cx.max(12) + 2 * (FIRE_RING + SPECIAL_RING) + 6
 }
 
-/// Widens the Word column to fit the longest word on the list, measured as [`draw_word`] draws
-/// it, and returns it to its default width when nothing needs more. Never narrower than the
-/// default, so the other columns do not jump about from turn to turn.
-unsafe fn fit_word_column(ui: &Ui, v: &View) {
+/// A new width if the Word column needs to grow or shrink. Never below its default width.
+unsafe fn word_column_width(ui: &Ui, v: &View) -> Option<i32> {
     let hdc = GetDC(ui.list);
     if hdc.is_invalid() {
-        return;
+        return None;
     }
     let old = SelectObject(hdc, HGDIOBJ(ui.tile_font.0));
     let needed = v
@@ -1933,14 +2040,7 @@ unsafe fn fit_word_column(ui: &Ui, v: &View) {
     let width = needed.max(COLUMNS[WORD_COLUMN as usize].1);
     let current =
         SendMessageW(ui.list, LVM_GETCOLUMNWIDTH, WPARAM(WORD_COLUMN as usize), LPARAM(0)).0 as i32;
-    if width != current {
-        SendMessageW(
-            ui.list,
-            LVM_SETCOLUMNWIDTH,
-            WPARAM(WORD_COLUMN as usize),
-            LPARAM(width as isize),
-        );
-    }
+    (width != current).then_some(width)
 }
 
 unsafe fn notify(ui: &Ui, lparam: LPARAM) -> Option<LRESULT> {
@@ -1952,11 +2052,8 @@ unsafe fn notify(ui: &Ui, lparam: LPARAM) -> Option<LRESULT> {
         LVN_GETDISPINFOW => {
             let info = &mut *(lparam.0 as *mut NMLVDISPINFOW);
             if (info.item.mask & LVIF_TEXT).0 != 0 && info.item.cchTextMax > 0 {
-                let text = cell_text(
-                    &view().lock().unwrap(),
-                    info.item.iItem as usize,
-                    info.item.iSubItem,
-                );
+                let text =
+                    cell_text(&ui.view.borrow(), info.item.iItem as usize, info.item.iSubItem);
                 let max = info.item.cchTextMax as usize - 1;
                 let units: Vec<u16> = text.encode_utf16().take(max).chain([0]).collect();
                 std::ptr::copy_nonoverlapping(units.as_ptr(), info.item.pszText.0, units.len());
@@ -1981,7 +2078,7 @@ unsafe fn notify(ui: &Ui, lparam: LPARAM) -> Option<LRESULT> {
                     ui.colour_text.as_ref().filter(|_| EMOJI_COLUMNS.contains(&cd.iSubItem))
                 {
                     let (text, live) = {
-                        let v = view().lock().unwrap();
+                        let v = ui.view.borrow();
                         (cell_text(&v, cd.nmcd.dwItemSpec, cd.iSubItem), v.live)
                     };
                     let rc = cell_rect(ui.list, cd.nmcd.dwItemSpec, cd.iSubItem);
@@ -1993,7 +2090,7 @@ unsafe fn notify(ui: &Ui, lparam: LPARAM) -> Option<LRESULT> {
                     colour.draw(cd.nmcd.hdc, &band, &text, live, right);
                     return Some(LRESULT(CDRF_SKIPDEFAULT as isize));
                 }
-                let live = view().lock().unwrap().live;
+                let live = ui.view.borrow().live;
                 cd.clrText = colorref(if live { (0, 0, 0) } else { (150, 150, 150) });
                 return Some(LRESULT(CDRF_NEWFONT as isize));
             }
@@ -2008,7 +2105,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_CREATE => match create(hwnd) {
             Ok(ui) => {
                 layout(hwnd, &ui);
-                refresh(hwnd, &ui);
+                let _ = SetWindowTextW(ui.status, &HSTRING::from(ui.view.borrow().header.as_str()));
                 UI.with(|u| *u.borrow_mut() = Some(ui));
                 LRESULT(0)
             }
@@ -2059,6 +2156,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_TIMER if wparam.0 == ID_SAVE => {
             let _ = KillTimer(hwnd, ID_SAVE);
             save_now();
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == ID_SEARCH_SPINNER => {
+            UI.with(|u| {
+                if let Some(ui) = u.borrow().as_ref() {
+                    if let Some(frame) = ui.search_frame.get() {
+                        let frame = (frame + 1) % 4;
+                        ui.search_frame.set(Some(frame));
+                        draw_search_spinner(ui, frame);
+                    }
+                }
+            });
             LRESULT(0)
         }
         WM_SETCURSOR if HWND(wparam.0 as _) == hwnd && (lparam.0 & 0xffff) as u32 == HTCLIENT => {
@@ -2173,17 +2282,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_VIEW => {
-            let waited = PUBLISHED.lock().unwrap().map(|t| t.elapsed());
+            let Some((v, published)) = PENDING_VIEW.lock().unwrap().take() else {
+                return LRESULT(0);
+            };
+            let waited = published.elapsed();
             let drawing = std::time::Instant::now();
+            let combat = !matches!(v.mode, Mode::OutOfCombat) && !v.mode.fight_over();
             UI.with(|u| {
                 if let Some(ui) = u.borrow().as_ref() {
-                    refresh(hwnd, ui);
+                    refresh(hwnd, ui, v);
                 }
             });
-            let combat = {
-                let mode = &view().lock().unwrap().mode;
-                !matches!(mode, Mode::OutOfCombat) && !mode.fight_over()
-            };
             let first = STATE.with(|st| {
                 st.borrow_mut().as_mut().is_some_and(|st| st.combat.replace(combat).is_none())
             });
@@ -2192,7 +2301,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 "window",
                 format_args!(
                     "shown {} after publishing, updated in {}",
-                    waited.map(telemetry::ms).unwrap_or_default(),
+                    telemetry::ms(waited),
                     telemetry::since(drawing)
                 ),
             );
@@ -2227,6 +2336,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_DESTROY => {
             let _ = KillTimer(hwnd, ID_SAVE);
             let _ = KillTimer(hwnd, ID_SHADE);
+            let _ = KillTimer(hwnd, ID_SEARCH_SPINNER);
             save_now();
             // Dropped here, while the window is still being destroyed, not with the thread's
             // locals after `main` returns. Its Direct2D and DirectWrite objects — the item icons

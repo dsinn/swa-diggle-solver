@@ -117,6 +117,8 @@ pub struct View {
     /// Diggle's own turn-log lines for this board: warnings, the status tick, the band.
     pub notes: String,
     pub rows: Vec<ListRow>,
+    /// The list may grow or change order while the search is still running.
+    pub searching: bool,
     /// `false` greys the list: it is the last turn's, kept up while the game is between turns.
     pub live: bool,
 }
@@ -129,6 +131,7 @@ impl Default for View {
             header: "waiting for the game to write a save".into(),
             notes: String::new(),
             rows: Vec::new(),
+            searching: false,
             live: false,
         }
     }
@@ -143,9 +146,25 @@ impl View {
         prev: &View, snap: &Snapshot, res: &Resources, peaks: &mut HashMap<String, i64>,
         options: crate::turn::Options,
     ) -> View {
+        Self::next_inner(prev, snap, res, peaks, options, None).unwrap()
+    }
+
+    /// Publishes the empty working view and then the ranked results so far. A callback that
+    /// returns false cancels the turn.
+    pub fn next_with_progress(
+        prev: &View, snap: &Snapshot, res: &Resources, peaks: &mut HashMap<String, i64>,
+        options: crate::turn::Options, mut publish: impl FnMut(View) -> bool,
+    ) -> Option<View> {
+        Self::next_inner(prev, snap, res, peaks, options, Some(&mut publish))
+    }
+
+    fn next_inner(
+        prev: &View, snap: &Snapshot, res: &Resources, peaks: &mut HashMap<String, i64>,
+        options: crate::turn::Options, publish: Option<&mut dyn FnMut(View) -> bool>,
+    ) -> Option<View> {
         let folder = snap.dir.join(&snap.file).display().to_string();
         let mode = classify(snap);
-        match &mode {
+        Some(match &mode {
             Mode::OutOfCombat => {
                 peaks.clear();
                 // No header: the banner already says it.
@@ -156,13 +175,14 @@ impl View {
                 folder,
                 mode: mode.clone(),
                 live: false,
+                searching: false,
                 ..prev.clone()
             },
             Mode::CombatPlayerTurn => {
                 let cs = snap.combat.as_ref().expect("a player turn has a save");
                 let always_cast = crate::spells::always_cast_from_config(&snap.dir);
-                match Self::turn(cs, res, peaks, options, always_cast) {
-                    Ok(v) => View { folder, ..v },
+                match Self::turn(cs, res, peaks, options, always_cast, &folder, publish) {
+                    Ok(v) => v?,
                     Err(e) => View {
                         mode,
                         folder,
@@ -171,17 +191,22 @@ impl View {
                     },
                 }
             }
-        }
+        })
     }
 
     fn turn(
         cs: &crate::game::save::Table, res: &Resources, peaks: &mut HashMap<String, i64>,
-        options: crate::turn::Options, always_cast: bool,
-    ) -> Result<View, crate::Error> {
+        options: crate::turn::Options, always_cast: bool, folder: &str,
+        publish: Option<&mut dyn FnMut(View) -> bool>,
+    ) -> Result<Option<View>, crate::Error> {
         let started = std::time::Instant::now();
         let Some(mut plan) = crate::turn::plan(cs, &res.game_dir, &res.letters, peaks, options)?
         else {
-            return Ok(View { mode: Mode::CombatPlayerTurn, ..View::default() });
+            return Ok(Some(View {
+                mode: Mode::CombatPlayerTurn,
+                folder: folder.into(),
+                ..View::default()
+            }));
         };
         // The player can cast, so the search scores each word by its best option — see
         // `crate::spells`. Diggle's own plan leaves this `None`.
@@ -194,20 +219,6 @@ impl View {
         book.choose = true;
         plan.mods.spells = Some(book.clone());
         let planned = started.elapsed();
-        let ranking = std::time::Instant::now();
-        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-        let list = crate::search::ranked(
-            &res.dict,
-            &res.scorer,
-            &plan.tiles,
-            &plan.geom,
-            &plan.mods,
-            plan.goal,
-            &plan.picking,
-            threads,
-        );
-        let ranked = ranking.elapsed();
-        let annotating = std::time::Instant::now();
         let mut notes = plan.notes.clone();
         if let Some(name) = &res.source.mod_name {
             notes.push(format!("Dictionary from {name}"));
@@ -219,49 +230,103 @@ impl View {
                 plan.name
             ));
         }
-        if list.is_empty() {
-            notes.push("nothing playable on this board".into());
+        let us = match (cs.int_at("rpg.player.health"), cs.int_at("rpg.player.maxHealth")) {
+            (Some(h), Some(m)) => format!("{h}/{m}"),
+            _ => "?".into(),
+        };
+        let mut enemy = format!("{} {}+{}hp", plan.name, plan.health, plan.armour);
+        if plan.deciding_health != plan.health {
+            enemy.push_str(&format!(" (aiming against {})", plan.deciding_health));
         }
+        if plan.first_sighting {
+            enemy.push_str(" - max hp assumed from first sighting");
+        }
+        let base = View {
+            mode: Mode::CombatPlayerTurn,
+            folder: folder.into(),
+            header: format!("{enemy}  |  you {us}hp  |  {}", goal_words(plan.goal)),
+            notes: notes.iter().map(|n| n.trim()).collect::<Vec<_>>().join("\r\n"),
+            live: true,
+            ..View::default()
+        };
         let swears = lexica.words_for("swears");
-        let rows = rows(&plan, cs, &res.scorer, &book, &list, ROW_CAP)
-            .into_iter()
-            .map(|row| {
-                let profane = swears.is_some_and(|w| w.contains(&row.word.to_ascii_uppercase()));
-                let spans: Vec<usize> = row
-                    .letters
-                    .iter()
-                    .map(|l| match l.wildcard {
-                        true => 1,
-                        false => plan.tiles.get(l.tile).map_or(1, |t| t.letter.chars().count()),
-                    })
-                    .collect();
-                let censored = match profane {
-                    true => super::censor::tiles_hidden(&row.word, &spans),
-                    false => vec![false; spans.len()],
-                };
-                let cells = row
-                    .letters
-                    .iter()
-                    .zip(censored)
-                    .map(|(l, censor)| {
-                        let cell = match plan.tiles.get(l.tile) {
-                            Some(tile) => cell_for(res, tile, &l.text),
-                            None => Cell {
-                                letter: l.text.clone(),
-                                colour: super::palette::GREY,
-                                ink: (0, 0, 0),
-                                wildcard: false,
-                                ring: None,
-                                burning: false,
-                                censor: false,
-                            },
-                        };
-                        Cell { wildcard: l.wildcard, censor, ..cell }
-                    })
-                    .collect();
-                ListRow { row, cells, profane }
-            })
-            .collect();
+        let make_rows = |list: &[crate::search::Candidate]| {
+            rows(&plan, cs, &res.scorer, &book, list, ROW_CAP)
+                .into_iter()
+                .map(|row| {
+                    let profane =
+                        swears.is_some_and(|w| w.contains(&row.word.to_ascii_uppercase()));
+                    let spans: Vec<usize> = row
+                        .letters
+                        .iter()
+                        .map(|l| match l.wildcard {
+                            true => 1,
+                            false => plan.tiles.get(l.tile).map_or(1, |t| t.letter.chars().count()),
+                        })
+                        .collect();
+                    let censored = match profane {
+                        true => super::censor::tiles_hidden(&row.word, &spans),
+                        false => vec![false; spans.len()],
+                    };
+                    let cells = row
+                        .letters
+                        .iter()
+                        .zip(censored)
+                        .map(|(l, censor)| {
+                            let cell = match plan.tiles.get(l.tile) {
+                                Some(tile) => cell_for(res, tile, &l.text),
+                                None => Cell {
+                                    letter: l.text.clone(),
+                                    colour: super::palette::GREY,
+                                    ink: (0, 0, 0),
+                                    wildcard: false,
+                                    ring: None,
+                                    burning: false,
+                                    censor: false,
+                                },
+                            };
+                            Cell { wildcard: l.wildcard, censor, ..cell }
+                        })
+                        .collect();
+                    ListRow { row, cells, profane }
+                })
+                .collect()
+        };
+        let ranking = std::time::Instant::now();
+        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+        let list = if let Some(publish) = publish {
+            if !publish(View { searching: true, ..base.clone() }) {
+                return Ok(None);
+            }
+            let Some(list) = crate::search::ranked_with_progress(
+                &res.dict,
+                &res.scorer,
+                &plan.tiles,
+                &plan.geom,
+                &plan.mods,
+                plan.goal,
+                &plan.picking,
+                threads,
+                |list| publish(View { rows: make_rows(list), searching: true, ..base.clone() }),
+            ) else {
+                return Ok(None);
+            };
+            list
+        } else {
+            crate::search::ranked(
+                &res.dict,
+                &res.scorer,
+                &plan.tiles,
+                &plan.geom,
+                &plan.mods,
+                plan.goal,
+                &plan.picking,
+                threads,
+            )
+        };
+        let ranked = ranking.elapsed();
+        let annotating = std::time::Instant::now();
+        let rows = make_rows(&list);
         super::telemetry::note(
             "rank",
             format_args!(
@@ -277,25 +342,14 @@ impl View {
                 super::telemetry::since(annotating),
             ),
         );
-        let us = match (cs.int_at("rpg.player.health"), cs.int_at("rpg.player.maxHealth")) {
-            (Some(h), Some(m)) => format!("{h}/{m}"),
-            _ => "?".into(),
-        };
-        let mut enemy = format!("{} {}+{}hp", plan.name, plan.health, plan.armour);
-        if plan.deciding_health != plan.health {
-            enemy.push_str(&format!(" (aiming against {})", plan.deciding_health));
+        let mut result = View { rows, ..base };
+        if list.is_empty() {
+            if !result.notes.is_empty() {
+                result.notes.push_str("\r\n");
+            }
+            result.notes.push_str("nothing playable on this board");
         }
-        if plan.first_sighting {
-            enemy.push_str(" - max hp assumed from first sighting");
-        }
-        Ok(View {
-            mode: Mode::CombatPlayerTurn,
-            folder: String::new(),
-            header: format!("{enemy}  |  you {us}hp  |  {}", goal_words(plan.goal)),
-            notes: notes.iter().map(|n| n.trim()).collect::<Vec<_>>().join("\r\n"),
-            rows,
-            live: true,
-        })
+        Ok(Some(result))
     }
 }
 
@@ -391,6 +445,39 @@ mod tests {
             "names the file it follows"
         );
         assert!(v.header.contains("first sighting"), "{}", v.header);
+    }
+
+    #[test]
+    fn a_search_shows_its_spinner_until_the_final_view() {
+        let res = res();
+        let prev = View::default();
+        let snap = snap(Some(&turn()));
+        let mut updates = Vec::new();
+        let final_view = View::next_with_progress(
+            &prev,
+            &snap,
+            &res,
+            &mut Default::default(),
+            Default::default(),
+            |v| {
+                updates.push(v);
+                true
+            },
+        )
+        .unwrap();
+        assert!(updates[0].rows.is_empty());
+        assert!(updates.iter().all(|v| v.searching && v.live && v.folder == final_view.folder));
+        assert!(!final_view.searching);
+        assert!(!final_view.rows.is_empty());
+        assert!(View::next_with_progress(
+            &prev,
+            &snap,
+            &res,
+            &mut Default::default(),
+            Default::default(),
+            |_| false,
+        )
+        .is_none());
     }
 
     /// **A resisted lexicon is listed, scored down.** The crypt slime takes 1.5x from slime words;
